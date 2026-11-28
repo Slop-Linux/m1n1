@@ -37,9 +37,22 @@ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
     image_size += 4;
     image_size = ALIGN_UP(image_size, SZ_16K);
 
-    // SEPFW
-    size_t sepfw_off = image_size;
+    // Bootargs
+    size_t bootargs_off = image_size;
+    const size_t bootargs_size = SZ_16K;
+    image_size += bootargs_size;
 
+    printf("chainload: Total image size: 0x%lx\n", image_size);
+
+    /*
+     * 26A428 iBoot follows the Mach-O payload (BootKC-le) with RTBuddySeg,
+     * the __OS_LOG segments of the IOPs it started (DCP, DCPEXT0, DCPEXT1,
+     * AOP, MTP: segment-ranges flags 0xa, remap == phys, 16K-aligned in that
+     * order), and then with SEPFW. The image at the locked RVBAR base is larger
+     * than our Mach-O and already reaches into RTBuddySeg, so SEPFW must not
+     * follow it there: it moves to our heap, above top_of_kernel_data, as the
+     * proxy chainloader places it, and the next heap starts above it.
+     */
     int anode = adt_path_offset(adt, "/chosen/memory-map");
     if (anode < 0) {
         printf("chainload: /chosen/memory-map not found\n");
@@ -51,15 +64,15 @@ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
         return -1;
     }
 
-    image_size += sepfw[1];
-    image_size = ALIGN_UP(image_size, SZ_16K);
+    void *new_sepfw = memalign(SZ_16K, sepfw[1]);
+    memcpy(new_sepfw, (void *)sepfw[0], sepfw[1]);
 
-    // Bootargs
-    size_t bootargs_off = image_size;
-    const size_t bootargs_size = SZ_16K;
-    image_size += bootargs_size;
-
-    printf("chainload: Total image size: 0x%lx\n", image_size);
+    sepfw[0] = (u64)new_sepfw;
+    if (adt_setprop(adt, anode, "SEPFW", &sepfw, sizeof(sepfw)) < 0) {
+        printf("chainload: Failed to set SEPFW prop\n");
+        free(new_sepfw);
+        return -1;
+    }
 
     size_t stub_size = _chainload_stub_end - _chainload_stub_start;
 
@@ -81,22 +94,12 @@ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
     // Add end padding
     memset(p, 0, 4);
 
-    // Copy SEPFW
-    memcpy(new_image + sepfw_off, (void *)sepfw[0], sepfw[1]);
-
-    // Adjust ADT SEPFW address
-    sepfw[0] = new_base + sepfw_off;
-    if (adt_setprop(adt, anode, "SEPFW", &sepfw, sizeof(sepfw)) < 0) {
-        printf("chainload: Failed to set SEPFW prop\n");
-        free(new_image);
-        return -1;
-    }
-
     // Copy bootargs
     struct boot_args *new_boot_args = new_image + bootargs_off;
     *new_boot_args = cur_boot_args;
-    // Keep the next heap above both the inherited reservation and the loaded image.
-    new_boot_args->top_of_kernel_data = max(cur_boot_args.top_of_kernel_data, new_base + image_size);
+    // Keep the next heap above the inherited reservation, the loaded image and SEPFW.
+    new_boot_args->top_of_kernel_data =
+        max(max(cur_boot_args.top_of_kernel_data, new_base + image_size), sepfw[0] + sepfw[1]);
 
     // Copy chainload stub
     void *stub = new_image + image_size;
