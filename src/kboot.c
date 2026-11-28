@@ -1977,6 +1977,64 @@ static int dt_reserve_dcpext_firmware(void)
     return 0;
 }
 
+/*
+ * 26A428 iBoot starts the internal DCP from DRAM and leaves dart-dcp locked
+ * with its page tables. Every iop-dcp-nub segment but __OS_LOG lies in a
+ * carveout reserved above (region-id-49/50/57/94/95) or in /vram. __OS_LOG
+ * (flags 0xa, remap == phys, IOVA inside dart-dcp vm-base 1 TiB) is iBoot's
+ * RTBuddySeg allocation in the kernel region instead, where Linux sees
+ * usable RAM, and the running DCP keeps writing its log there. Flag bit 3
+ * marks exactly the RTBuddySeg segments in the ADT.
+ */
+static int dt_reserve_dcp_oslog(void)
+{
+    int fdt_node = fdt_path_offset(dt, "dcp");
+    if (fdt_node < 0)
+        return 0;
+
+    int node = adt_path_offset(adt, "/arm-io/dcp/iop-dcp-nub");
+    if (node < 0)
+        bail("ADT: /arm-io/dcp/iop-dcp-nub not found\n");
+
+    uint32_t dev_phandle = fdt_get_phandle(dt, fdt_node);
+    if (!dev_phandle) {
+        int ret = fdt_generate_phandle(dt, &dev_phandle);
+        if (!ret)
+            ret = fdt_setprop_u32(dt, fdt_node, "phandle", dev_phandle);
+        if (ret != 0)
+            bail("FDT: couldn't set 'dcp.phandle' property: %d\n", ret);
+    }
+
+    u32 len;
+    const struct adt_segment_ranges *seg = adt_getprop(adt, node, "segment-ranges", &len);
+    if (!seg)
+        bail("ADT: DCP segment-ranges not found\n");
+
+    for (unsigned int i = 0; i < len / sizeof(*seg); i++, seg++) {
+        if (!(seg->unk & 8))
+            continue;
+
+        char node_name[64];
+        snprintf(node_name, sizeof(node_name), "asc-firmware@%lx", seg->phys);
+        size_t size = ALIGN_UP(seg->size, SZ_16K);
+
+        int mem_node =
+            dt_get_or_add_reserved_mem(node_name, "apple,asc-mem", true, seg->phys, size);
+        if (mem_node < 0)
+            return mem_node;
+        uint32_t mem_phandle = fdt_get_phandle(dt, mem_node);
+
+        int ret = dt_device_set_reserved_mem(mem_node, node_name, dev_phandle, seg->remap, size);
+        if (ret < 0)
+            return ret;
+        ret = dt_device_add_mem_region("dcp", mem_phandle, NULL);
+        if (ret < 0)
+            return ret;
+    }
+
+    return 0;
+}
+
 static struct disp_mapping disp_reserved_regions_t8103[] = {
     {"region-id-50", "dcp_data", true, false, false},
     {"region-id-57", "region57", true, false, false},
@@ -2094,6 +2152,8 @@ static int dt_set_display(void)
                                            ARRAY_SIZE(disp_reserved_regions_t8112));
         if (ret)
             return ret;
+        if (!fdt_node_check_compatible(dt, 0, "apple,t8132"))
+            ret = dt_reserve_dcp_oslog();
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6000") ||
                !fdt_node_check_compatible(dt, 0, "apple,t6001") ||
                !fdt_node_check_compatible(dt, 0, "apple,t6002")) {
